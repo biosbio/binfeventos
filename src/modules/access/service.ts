@@ -299,6 +299,10 @@ export async function decideTransfer(ctx: AuthContext, input: ApproveTransferInp
   if (request.status !== "ELIGIBILITY_CHECK" && request.status !== "AWAITING_CONFIRMATION") {
     throw new ConflictError(`Pedido em estado ${request.status}.`);
   }
+  // F14: quem pediu a transferência nunca a decide (nem aprova nem rejeita).
+  if (request.requesterUserId === ctx.userId) {
+    throw new BusinessRuleError("Segregação de funções: quem pede a transferência não pode decidi-la.");
+  }
   if (request.ticket.status !== "ISSUED" || request.ticket.holderUserId !== request.requesterUserId) {
     throw new BusinessRuleError("O titular mudou; este pedido de transferência já não é elegível.");
   }
@@ -340,6 +344,7 @@ export async function decideTransfer(ctx: AuthContext, input: ApproveTransferInp
       !["ELIGIBILITY_CHECK", "AWAITING_CONFIRMATION"].includes(fresh.status) ||
       fresh.ticket.status !== "ISSUED" ||
       fresh.ticket.holderUserId !== fresh.requesterUserId ||
+      fresh.requesterUserId === ctx.userId ||
       fresh.ticket.session.startsAt.getTime() <= Date.now()
     ) {
       throw new ConflictError("Titular ou estado do pedido foi alterado.");
@@ -425,7 +430,10 @@ export async function decideTransfer(ctx: AuthContext, input: ApproveTransferInp
     action: "ticket.transfer_completed",
     after: sanitizeForAudit({ requestId: result.id, ticketId: result.ticketId }),
   });
-  return { approved: true, ticketId: result.ticketId, newQrToken: secret };
+  // F-01/F14: o novo segredo QR NUNCA é devolvido ao aprovador — só o
+  // hash fica guardado; o novo titular obtém o QR pelo fluxo normal
+  // (getQrToken, que roda o segredo outra vez).
+  return { approved: true, ticketId: result.ticketId };
 }
 
 /**
@@ -447,7 +455,12 @@ export async function validateEntry(ctx: AuthContext, input: ValidateQrInput) {
   const ticket = await prisma.ticket.findUnique({
     where: { qrSecretHash: qrHash },
     include: {
-      session: { select: { id: true, eventId: true, startsAt: true, endsAt: true, doorsOpenAt: true } },
+      session: {
+        select: {
+          id: true, eventId: true, startsAt: true, endsAt: true, doorsOpenAt: true,
+          event: { select: { status: true } },
+        },
+      },
       orderAttendee: { select: { fullName: true } },
       order: { select: { status: true } },
     },
@@ -455,7 +468,7 @@ export async function validateEntry(ctx: AuthContext, input: ValidateQrInput) {
 
   const now = new Date();
 
-  const deny = async (reason: string) => {
+  const deny = async (reason: string, responseReason: string = reason) => {
     await prisma.accessEvent.create({
       data: {
         organizationId,
@@ -468,7 +481,7 @@ export async function validateEntry(ctx: AuthContext, input: ValidateQrInput) {
         identityVerified: input.identityVerified,
       },
     });
-    return { allowed: false, reason };
+    return { allowed: false, reason: responseReason };
   };
 
   if (!canValidateOrganizationWide) {
@@ -485,6 +498,12 @@ export async function validateEntry(ctx: AuthContext, input: ValidateQrInput) {
   if (!ticket) return deny("INVALID_QR");
   if (ticket.organizationId !== ctx.organizationId) return deny("INVALID_QR");
 
+  // F9: bilhete de evento cancelado/suspenso (ou ainda não publicado)
+  // nunca entra, mesmo dentro da janela da sessão. SOLD_OUT continua a
+  // admitir quem já comprou.
+  if (ticket.session.event.status !== "PUBLISHED" && ticket.session.event.status !== "SOLD_OUT") {
+    return deny("TICKET_CANCELLED", `EVENT_${ticket.session.event.status}`);
+  }
   if (ticket.order.status !== "CONFIRMED" && ticket.order.status !== "PARTIALLY_REFUNDED") {
     return deny("TICKET_CANCELLED");
   }

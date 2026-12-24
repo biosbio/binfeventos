@@ -5,6 +5,7 @@ import { AppError, UnauthorizedError } from "@/shared/errors";
 import { decryptMfaSecret, hashPassword, rateLimit, sha256, safeEqual } from "@/shared/lib/security";
 import { adminPasswordSchema, passwordSchema } from "./schemas";
 import { deliverEmail } from "./panel-auth";
+import { isKnownIp } from "@/shared/lib/request-security";
 
 const CODE_TTL_MS = 10 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
@@ -27,7 +28,7 @@ async function findAccountType(email: string) {
 
 /** Starts recovery without disclosing whether an email is registered. */
 export async function startPasswordRecovery(email: string, ip: string) {
-  if (await rateLimit(`password-reset:ip:${ip}`, 10, 15 * 60 * 1000) ||
+  if ((isKnownIp(ip) && await rateLimit(`password-reset:ip:${ip}`, 10, 15 * 60 * 1000)) ||
       await rateLimit(`password-reset:email:${email}`, 5, 15 * 60 * 1000)) {
     throw new AppError("RATE_LIMITED", 429, "Demasiados pedidos. Aguarde antes de tentar novamente.");
   }
@@ -64,7 +65,7 @@ export async function startPasswordRecovery(email: string, ip: string) {
 
 /** Returns available recovery methods after the user submits the account email. */
 export async function getPasswordRecoveryMethods(email: string, ip: string): Promise<{ methods: ["EMAIL"] | ["TOTP"]; requireTotp: boolean }> {
-  if (await rateLimit(`password-reset-options:ip:${ip}`, 20, 15 * 60 * 1000) ||
+  if ((isKnownIp(ip) && await rateLimit(`password-reset-options:ip:${ip}`, 20, 15 * 60 * 1000)) ||
       await rateLimit(`password-reset-options:email:${email}`, 8, 15 * 60 * 1000)) {
     throw new AppError("RATE_LIMITED", 429, "Demasiadas tentativas. Aguarde antes de tentar novamente.");
   }
@@ -80,7 +81,7 @@ export async function completePasswordRecovery(input: {
   code?: string;
   totpCode?: string;
 }, ip: string): Promise<void> {
-  if (await rateLimit(`password-reset-confirm:ip:${ip}`, 10, 15 * 60 * 1000) ||
+  if ((isKnownIp(ip) && await rateLimit(`password-reset-confirm:ip:${ip}`, 10, 15 * 60 * 1000)) ||
       await rateLimit(`password-reset-confirm:email:${input.email}`, 8, 15 * 60 * 1000)) {
     throw new AppError("RATE_LIMITED", 429, "Demasiadas tentativas. Aguarde antes de tentar novamente.");
   }

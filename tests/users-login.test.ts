@@ -71,6 +71,7 @@ describe("login MFA policy", () => {
     await expect(loginUser({ email: "customer@example.com", password: "pass" })).resolves.toEqual({
       mfaRequired: false,
       isAdmin: false,
+      mfaSetupRequired: false,
     });
 
     expect(mocks.verifyTotp).not.toHaveBeenCalled();
@@ -94,7 +95,7 @@ describe("login MFA policy", () => {
     expect(mocks.createSession).not.toHaveBeenCalled();
   });
 
-  it("marks the admin panel as verified after successful login MFA", async () => {
+  it("marks the admin panel as verified (janela curta de 10 min, A3) after successful login MFA", async () => {
     mocks.findUser.mockResolvedValue({
       id: "admin-1",
       email: "admin@example.com",
@@ -107,8 +108,28 @@ describe("login MFA policy", () => {
 
     const result = await loginUser({ email: "admin@example.com", password: "pass", totpCode: "123456" });
 
-    expect(result).toEqual({ mfaRequired: false, isAdmin: true });
+    expect(result).toEqual({ mfaRequired: false, isAdmin: true, mfaSetupRequired: false });
     expect(mocks.verifyTotp).toHaveBeenCalledWith({ token: "123456", secret: "authenticator-secret" });
     expect(mocks.createSession).toHaveBeenCalledWith("admin-1", null, true);
+  });
+
+  it("admin designado sem MFA entra só para configurar MFA (mfaSetupRequired, sem painel verificado)", async () => {
+    mocks.findUser.mockResolvedValue({
+      id: "admin-2",
+      email: "designado@example.com",
+      passwordHash: "hash",
+      status: "ACTIVE",
+      platformRole: "PLATFORM_ADMIN",
+      mfaEnabled: false,
+      mfaSecret: null,
+    });
+
+    await expect(loginUser({ email: "designado@example.com", password: "pass" })).resolves.toEqual({
+      mfaRequired: false,
+      isAdmin: false,
+      mfaSetupRequired: true,
+    });
+    expect(mocks.verifyTotp).not.toHaveBeenCalled();
+    expect(mocks.createSession).toHaveBeenCalledWith("admin-2", null, false);
   });
 });

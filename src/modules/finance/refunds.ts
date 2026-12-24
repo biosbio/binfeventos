@@ -7,9 +7,12 @@ import {
 } from "@/shared/errors";
 import { writeAudit, sanitizeForAudit } from "@/shared/audit";
 import type { AuthContext } from "@/shared/auth";
-import type {
-  ApproveRefundInput,
-  RequestRefundInput,
+import {
+  isVerifiableProviderRef,
+  proportionalTicketCancellationCount,
+  type ApproveRefundInput,
+  type CompleteRefundInput,
+  type RequestRefundInput,
 } from "./schemas";
 
 // ============================================================
@@ -22,7 +25,11 @@ import type {
 // 2. Reembolsos totais e parciais, sempre associados à venda
 //    original, sem duplicações, com motivo e responsáveis.
 // 3. Tudo registado no livro-razão (REFUND) — imutável.
-// 4. Bilhetes da encomenda são cancelados em reembolso total.
+// 4. Bilhetes da encomenda são cancelados em reembolso total e,
+//    proporcionalmente (arredondado para cima), em reembolso parcial.
+// 5. Concluir exige executor diferente de quem aprovou (F2), destino
+//    igual ao comprador/meio original e providerRef verificável e único;
+//    reembolso em dinheiro exige saída de caixa REFUND_PAID ligada.
 // ============================================================
 
 /** Solicitar reembolso (parcial ou total). */
@@ -145,25 +152,106 @@ export async function decideRefund(ctx: AuthContext, input: ApproveRefundInput) 
   return { approved: input.decision === "APPROVE", refundId: refund.id };
 }
 
-/** Regista a devolução efetiva após execução no prestador/banco. */
+/**
+ * Regista a devolução efetiva após execução no prestador/banco/caixa (F2).
+ *
+ * - Executor ≠ aprovador (genérico, organizador ou plataforma).
+ * - Destino = comprador/meio original: derivado no servidor da encomenda/
+ *   pagamento; destino declarado diferente é recusado.
+ * - providerRef com formato verificável, diferente da referência do
+ *   pagamento original e nunca reutilizado noutro reembolso concluído.
+ * - Pagamento original em dinheiro: exige movimento REFUND_PAID ligado a
+ *   este reembolso (saída de caixa por segunda pessoa, ver boxoffice).
+ * - Parcial cancela bilhetes proporcionalmente (para cima); sem bilhetes
+ *   ISSUED suficientes para cancelar, o parcial é bloqueado — dinheiro
+ *   devolvido com bilhete válido não existe.
+ * - Obrigação de pagamento capturado recusado (obligationSource) pode ser
+ *   concluída mesmo sem encomenda confirmada, sem a confirmar/refundar.
+ */
 export async function completeRefund(
   ctx: AuthContext,
-  input: { refundId: string; providerRef: string; evidenceNotes: string },
+  input: CompleteRefundInput,
 ) {
   const organizationId = ctx.organizationId;
   if (!organizationId) throw new ForbiddenError("no-active-organization");
   if (!ctx.permissions.has("refund:approve")) throw new ForbiddenError("refund:approve");
+  if (!isVerifiableProviderRef(input.providerRef)) {
+    throw new BusinessRuleError(
+      "providerRef tem de ser a referência verificável do prestador/banco (8–200 caracteres, sem espaços).",
+    );
+  }
 
-  const refund = await prisma.refund.findUnique({ where: { id: input.refundId } });
+  const refund = await prisma.refund.findUnique({
+    where: { id: input.refundId },
+    include: {
+      order: { select: { buyerEmail: true, totalCents: true, status: true } },
+      payment: { select: { method: true, providerRef: true, amountCents: true } },
+    },
+  });
   if (!refund || refund.organizationId !== organizationId) throw new NotFoundError("Reembolso");
   if (refund.ticketId) throw new BusinessRuleError("Cancelamentos de bilhetes exigem registo do pagamento e confirmação final da plataforma.");
   if (refund.status !== "APPROVED" && refund.status !== "PROCESSING") {
     throw new ConflictError("Apenas reembolsos aprovados podem ser concluídos.");
   }
+  const approverIds = [
+    refund.approvedByUserId,
+    refund.organizerApprovedByUserId,
+    refund.platformApprovedByUserId,
+  ].filter((id): id is string => Boolean(id));
+  if (approverIds.includes(ctx.userId)) {
+    throw new BusinessRuleError(
+      "Segregação de funções: quem aprovou o reembolso não o pode concluir; é preciso outra pessoa a executar.",
+    );
+  }
   const orderId = refund.orderId;
   const paymentId = refund.paymentId;
   if (!orderId || !paymentId) {
     throw new BusinessRuleError("Reembolso sem encomenda ou pagamento associado.");
+  }
+
+  // Destino é o comprador/meio original — nunca um destino livre.
+  const destinationEmail = refund.order.buyerEmail.trim().toLowerCase();
+  const destinationMethod = refund.payment.method;
+  if (input.destinationEmail && input.destinationEmail.trim().toLowerCase() !== destinationEmail) {
+    throw new BusinessRuleError(
+      "O destino do reembolso tem de ser o comprador original da encomenda.",
+    );
+  }
+  if (input.destinationMethod && input.destinationMethod !== destinationMethod) {
+    throw new BusinessRuleError(
+      "O meio do reembolso tem de ser o meio do pagamento original.",
+    );
+  }
+  if (refund.payment.providerRef && input.providerRef === refund.payment.providerRef) {
+    throw new BusinessRuleError(
+      "A referência do reembolso não pode ser a referência do pagamento original.",
+    );
+  }
+  const reusedRef = await prisma.refund.findFirst({
+    where: {
+      providerRef: input.providerRef,
+      status: "COMPLETED",
+      id: { not: refund.id },
+    },
+    select: { id: true },
+  });
+  if (reusedRef) {
+    throw new ConflictError("Esta referência já foi usada para concluir outro reembolso.");
+  }
+
+  const isCapturedDeclineObligation = Boolean(refund.obligationSource);
+  let cashMovementId: string | null = null;
+  if (destinationMethod === "CASH") {
+    const movement = await prisma.cashMovement.findFirst({
+      where: { refundId: refund.id, type: "REFUND_PAID", amountCents: refund.amountCents },
+      select: { id: true },
+    });
+    if (!movement) {
+      throw new BusinessRuleError(
+        "Reembolso em dinheiro exige primeiro a saída de caixa REFUND_PAID ligada a este reembolso, registada por outra pessoa que não o operador do turno.",
+      );
+    }
+    cashMovementId = movement.id;
   }
 
   const result = await prisma.$transaction(async (tx) => {
@@ -174,7 +262,16 @@ export async function completeRefund(
         organizationId: organizationId,
         status: { in: ["APPROVED", "PROCESSING"] },
       },
-      data: { status: "COMPLETED", providerRef: input.providerRef },
+      data: {
+        status: "COMPLETED",
+        providerRef: input.providerRef,
+        refundExecutedByUserId: ctx.userId,
+        refundRecipient: destinationEmail,
+        refundMethod: destinationMethod,
+        refundPaidAt: new Date(),
+        refundEvidenceRef: cashMovementId ?? input.providerRef,
+        refundEvidenceNotes: input.evidenceNotes,
+      },
     });
     if (claimed.count !== 1) throw new ConflictError("Reembolso já foi concluído.");
 
@@ -182,7 +279,11 @@ export async function completeRefund(
       where: { id: orderId },
       select: { totalCents: true, status: true },
     });
-    if (!order || !["CONFIRMED", "PARTIALLY_REFUNDED", "REFUNDED"].includes(order.status)) {
+    if (!order) throw new NotFoundError("Encomenda");
+    if (
+      !isCapturedDeclineObligation &&
+      !["CONFIRMED", "PARTIALLY_REFUNDED", "REFUNDED"].includes(order.status)
+    ) {
       throw new BusinessRuleError("A encomenda já não permite concluir este reembolso.");
     }
 
@@ -190,24 +291,73 @@ export async function completeRefund(
       where: { orderId: orderId, status: "COMPLETED" },
       _sum: { amountCents: true },
     });
-    const fully = (completed._sum.amountCents ?? 0) >= order.totalCents;
-    const updatedOrder = await tx.order.updateMany({
-      where: {
-        id: orderId,
-        organizationId: organizationId,
-        status: { in: ["CONFIRMED", "PARTIALLY_REFUNDED", "REFUNDED"] },
-      },
-      data: { status: fully ? "REFUNDED" : "PARTIALLY_REFUNDED" },
-    });
-    if (updatedOrder.count !== 1) throw new ConflictError("Estado da encomenda foi alterado.");
+    const completedCents = completed._sum.amountCents ?? 0;
+    const fully = !isCapturedDeclineObligation && completedCents >= order.totalCents;
 
-    await tx.payment.updateMany({
-      where: {
-        id: paymentId,
-        status: { in: ["CONFIRMED", "PARTIALLY_REFUNDED"] },
-      },
-      data: { status: fully ? "REFUNDED" : "PARTIALLY_REFUNDED" },
-    });
+    let cancelledTickets = 0;
+    if (!isCapturedDeclineObligation) {
+      const updatedOrder = await tx.order.updateMany({
+        where: {
+          id: orderId,
+          organizationId: organizationId,
+          status: { in: ["CONFIRMED", "PARTIALLY_REFUNDED", "REFUNDED"] },
+        },
+        data: { status: fully ? "REFUNDED" : "PARTIALLY_REFUNDED" },
+      });
+      if (updatedOrder.count !== 1) throw new ConflictError("Estado da encomenda foi alterado.");
+
+      await tx.payment.updateMany({
+        where: {
+          id: paymentId,
+          status: { in: ["CONFIRMED", "PARTIALLY_REFUNDED"] },
+        },
+        data: { status: fully ? "REFUNDED" : "PARTIALLY_REFUNDED" },
+      });
+
+      if (fully) {
+        const cancelled = await tx.ticket.updateMany({
+          where: { orderId: orderId, status: { in: ["ISSUED", "USED", "TRANSFERRED"] } },
+          data: { status: "CANCELLED" },
+        });
+        cancelledTickets = cancelled.count;
+      } else {
+        // Parcial: cancela proporcionalmente (para cima). Se os bilhetes
+        // já foram usados/transferidos e não há ISSUED suficientes, o
+        // parcial fica bloqueado em vez de devolver dinheiro com bilhete
+        // válido — rollback de toda a conclusão.
+        const [totalTickets, alreadyCancelled] = await Promise.all([
+          tx.ticket.count({ where: { orderId: orderId } }),
+          tx.ticket.count({ where: { orderId: orderId, status: "CANCELLED" } }),
+        ]);
+        const toCancel = proportionalTicketCancellationCount({
+          totalTickets,
+          completedRefundCents: completedCents,
+          orderTotalCents: order.totalCents,
+          alreadyCancelledTickets: alreadyCancelled,
+        });
+        if (toCancel > 0) {
+          const candidates = await tx.ticket.findMany({
+            where: { orderId: orderId, status: "ISSUED" },
+            orderBy: { createdAt: "asc" },
+            take: toCancel,
+            select: { id: true },
+          });
+          if (candidates.length < toCancel) {
+            throw new BusinessRuleError(
+              "Reembolso parcial bloqueado: não há bilhetes por usar suficientes para cancelar proporcionalmente ao valor devolvido.",
+            );
+          }
+          const cancelled = await tx.ticket.updateMany({
+            where: { id: { in: candidates.map((ticket) => ticket.id) }, status: "ISSUED" },
+            data: { status: "CANCELLED" },
+          });
+          if (cancelled.count !== toCancel) {
+            throw new ConflictError("Os bilhetes foram alterados durante o reembolso.");
+          }
+          cancelledTickets = cancelled.count;
+        }
+      }
+    }
 
     await tx.financialLedgerEntry.create({
       data: {
@@ -221,26 +371,32 @@ export async function completeRefund(
       },
     });
 
-    if (fully) {
-      await tx.ticket.updateMany({
-        where: { orderId: orderId, status: { in: ["ISSUED", "USED", "TRANSFERRED"] } },
-        data: { status: "CANCELLED" },
-      });
-    }
-    return { refundId: refund.id, fully };
+    await writeAudit(
+      {
+        organizationId: organizationId,
+        actorUserId: ctx.userId,
+        action: "refund.completed",
+        critical: true,
+        after: sanitizeForAudit({
+          refundId: refund.id,
+          amountCents: refund.amountCents,
+          providerRef: input.providerRef,
+          evidence: input.evidenceNotes,
+          destinationEmail,
+          destinationMethod,
+          cashMovementId,
+          cancelledTickets,
+          fully,
+        }),
+      },
+      tx,
+    );
+    return { refundId: refund.id, fully, cancelledTickets };
   });
 
-  await writeAudit({
-    organizationId: organizationId,
-    actorUserId: ctx.userId,
-    action: "refund.completed",
-    after: sanitizeForAudit({
-      refundId: result.refundId,
-      amountCents: refund.amountCents,
-      providerRef: input.providerRef,
-      evidence: input.evidenceNotes,
-      fully: result.fully,
-    }),
-  });
-  return { completed: true, fullyRefunded: result.fully };
+  return {
+    completed: true,
+    fullyRefunded: result.fully,
+    cancelledTickets: result.cancelledTickets,
+  };
 }

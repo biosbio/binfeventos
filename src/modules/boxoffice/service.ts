@@ -27,7 +27,17 @@ import type { CreateOrderInput } from "@/modules/sales/schemas";
 // 4. Fecho com diferença é PERMITIDO: divergência registada
 //    (differenceCents + notes), lançamento CASH_DIFFERENCE no
 //    livro-razão e depósito em COUNTED — nunca ignorada.
+// 5. Segregação anti-fraude (F1/F4/F5/F-05): quem opera o turno
+//    não regista saídas de caixa do próprio turno, não confirma
+//    o próprio depósito nem apaga a própria diferença; fechar
+//    turno alheio só admin com justificação registada; fundo de
+//    abertura confirmado por outra pessoa ou pendente registado.
 // ============================================================
+
+/** Admin da organização (ou da plataforma) para exceções registadas. */
+function isCashAdmin(ctx: AuthContext): boolean {
+  return ctx.permissions.has("org:manage") || ctx.permissions.has("admin:platform");
+}
 
 /** Escopo: posto da organização do contexto. */
 async function scopedStation(ctx: AuthContext, stationCode: string) {
@@ -72,28 +82,74 @@ export async function openShift(ctx: AuthContext, input: OpenShiftInput) {
   });
   if (open) throw new ConflictError("Já existe um turno aberto neste posto para si.");
 
-  const shift = await prisma.cashShift.create({
-    data: {
-      organizationId: ctx.organizationId!,
-      eventId,
-      stationId: station.id,
-      operatorUserId: ctx.userId,
-      status: "OPEN",
-      openedAtLocal: new Date(), // fuso do posto — simplificação MVP
-      openingFloatCents: input.openingFloatCents,
-      expectedCents: input.openingFloatCents,
-    },
-    select: { id: true },
+  // F5: fundo de abertura não é autodeclarado como confirmado. Quem
+  // confirma tem de ser outra pessoa da organização; sem confirmador, o
+  // fundo fica registado como pendente de confirmação (auditoria +
+  // resposta) e a confirmação do depósito por outra pessoa é que fecha
+  // o ciclo sobre o esperado que inclui esse fundo.
+  const floatConfirmedByUserId = input.floatConfirmedByUserId ?? null;
+  if (floatConfirmedByUserId) {
+    if (floatConfirmedByUserId === ctx.userId) {
+      throw new BusinessRuleError(
+        "O fundo de abertura tem de ser confirmado por outra pessoa, não pelo operador do turno.",
+      );
+    }
+    const confirmerMembership = await prisma.orgMembership.findFirst({
+      where: {
+        organizationId: ctx.organizationId!,
+        userId: floatConfirmedByUserId,
+        acceptedAt: { not: null },
+        user: { status: "ACTIVE" },
+      },
+      select: { id: true },
+    });
+    if (!confirmerMembership) {
+      throw new BusinessRuleError(
+        "Quem confirma o fundo de abertura tem de ser um membro ativo da organização.",
+      );
+    }
+  }
+  const openingFloatConfirmation =
+    input.openingFloatCents === 0
+      ? "NOT_REQUIRED"
+      : floatConfirmedByUserId
+        ? "CONFIRMED_BY_OTHER"
+        : "PENDING_CONFIRMATION";
+
+  const shift = await prisma.$transaction(async (tx) => {
+    const created = await tx.cashShift.create({
+      data: {
+        organizationId: ctx.organizationId!,
+        eventId,
+        stationId: station.id,
+        operatorUserId: ctx.userId,
+        status: "OPEN",
+        openedAtLocal: new Date(), // fuso do posto — simplificação MVP
+        openingFloatCents: input.openingFloatCents,
+        expectedCents: input.openingFloatCents,
+      },
+      select: { id: true },
+    });
+    await writeAudit(
+      {
+        organizationId: ctx.organizationId!,
+        actorUserId: ctx.userId,
+        action: "shift.opened",
+        critical: true,
+        after: sanitizeForAudit({
+          shiftId: created.id,
+          station: station.code,
+          openingFloatCents: input.openingFloatCents,
+          openingFloatConfirmation,
+          floatConfirmedByUserId,
+        }),
+      },
+      tx,
+    );
+    return created;
   });
 
-  await writeAudit({
-    organizationId: ctx.organizationId!,
-    actorUserId: ctx.userId,
-    action: "shift.opened",
-    after: sanitizeForAudit({ shiftId: shift.id, station: station.code }),
-  });
-
-  return shift;
+  return { ...shift, openingFloatConfirmation, floatConfirmedByUserId };
 }
 
 /**
@@ -216,44 +272,219 @@ export async function boxOfficeSale(ctx: AuthContext, input: BoxOfficeSaleInput)
   return order;
 }
 
-/** Registar movimento de caixa autorizado (não-venda). */
+/**
+ * Registar movimento de caixa (não-venda) — F1/F-05.
+ *
+ * - Saídas (CASH_OUT/REFUND_PAID): só por utilizador com `cash:movement`
+ *   (ou admin da plataforma) QUE NÃO seja o operador do turno — é essa
+ *   segunda pessoa que autoriza; autoautorização do operador/organizador
+ *   vendedor deixa de existir. Teto: nunca acima do esperado do turno.
+ * - REFUND_PAID: só com `refundId` de reembolso APPROVED/PROCESSING da
+ *   mesma organização, valor exatamente igual, pagamento original em
+ *   dinheiro e pagador diferente de quem aprovou o reembolso. O reembolso
+ *   passa a PROCESSING; a conclusão continua em finance/refunds.
+ * - CASH_IN: só o operador do turno, ou admin com justificação registada.
+ * - Tudo numa transação com lock do turno + auditoria crítica (falha de
+ *   auditoria faz rollback do movimento).
+ */
 export async function registerCashMovement(
   ctx: AuthContext,
-  input: { shiftId: string; type: "CASH_IN" | "CASH_OUT" | "REFUND_PAID"; amountCents: number; reason: string }
+  input: {
+    shiftId: string;
+    type: "CASH_IN" | "CASH_OUT" | "REFUND_PAID";
+    amountCents: number;
+    reason: string;
+    refundId?: string;
+  }
 ) {
   if (!ctx.organizationId) throw new ForbiddenError("no-active-organization");
+  if (!Number.isInteger(input.amountCents) || input.amountCents <= 0) {
+    throw new BusinessRuleError("O valor do movimento tem de ser positivo.");
+  }
   const shift = await prisma.cashShift.findUnique({ where: { id: input.shiftId } });
   if (!shift || shift.organizationId !== ctx.organizationId) throw new NotFoundError("Turno");
-  if (
-    !ctx.permissions.has("cash:movement") &&
-    (!shift.eventId || !(await hasApprovedEventStaffRole(ctx, shift.eventId, "ORGANIZER")))
-  ) {
-    throw new ForbiddenError("cash:movement");
-  }
   if (shift.status !== "OPEN" && shift.status !== "CLOSING") {
     throw new ConflictError("Turno fechado não aceita movimentos.");
   }
 
-  await prisma.$transaction(async (tx) => {
-    await tx.cashMovement.create({
+  const isOperator = shift.operatorUserId === ctx.userId;
+  const isExit = input.type !== "CASH_IN";
+
+  if (isExit) {
+    if (!ctx.permissions.has("cash:movement") && !ctx.permissions.has("admin:platform")) {
+      throw new ForbiddenError("cash:movement");
+    }
+    if (isOperator) {
+      throw new BusinessRuleError(
+        "Quem opera o turno não regista saídas da própria caixa: é preciso outra pessoa com cash:movement.",
+      );
+    }
+    if (input.amountCents > shift.expectedCents) {
+      throw new BusinessRuleError(
+        "A saída não pode exceder o valor esperado em caixa neste turno.",
+      );
+    }
+  } else if (!isOperator) {
+    // Mexer na caixa alheia: só admin, com justificação registada.
+    if (!isCashAdmin(ctx) || input.reason.trim().length < 10) {
+      throw new ForbiddenError("cash:movement");
+    }
+  }
+
+  let refund: {
+    id: string;
+    organizationId: string;
+    amountCents: number;
+    status: string;
+    approvedByUserId: string | null;
+    payment: { method: string };
+  } | null = null;
+  if (input.type === "REFUND_PAID") {
+    if (!input.refundId) {
+      throw new BusinessRuleError("REFUND_PAID exige o refundId de um reembolso aprovado.");
+    }
+    refund = await prisma.refund.findUnique({
+      where: { id: input.refundId },
+      select: {
+        id: true,
+        organizationId: true,
+        amountCents: true,
+        status: true,
+        approvedByUserId: true,
+        payment: { select: { method: true } },
+      },
+    });
+    if (!refund || refund.organizationId !== ctx.organizationId) {
+      throw new NotFoundError("Reembolso");
+    }
+    if (refund.status !== "APPROVED" && refund.status !== "PROCESSING") {
+      throw new ConflictError("Só reembolsos aprovados podem ser pagos em caixa.");
+    }
+    if (input.amountCents !== refund.amountCents) {
+      throw new BusinessRuleError(
+        "O valor pago em caixa tem de ser exatamente o valor do reembolso aprovado.",
+      );
+    }
+    if (refund.payment.method !== "CASH") {
+      throw new BusinessRuleError(
+        "Reembolso de pagamento que não foi em dinheiro não sai da caixa: devolve-se pelo meio original.",
+      );
+    }
+    if (refund.approvedByUserId && refund.approvedByUserId === ctx.userId) {
+      throw new BusinessRuleError(
+        "Segregação de funções: quem aprovou o reembolso não o paga em caixa.",
+      );
+    }
+  } else if (input.refundId) {
+    throw new BusinessRuleError("refundId só é aceite em movimentos REFUND_PAID.");
+  }
+
+  const movement = await prisma.$transaction(async (tx) => {
+    // Lock do turno: teto e estado são revalidados sobre valores frescos,
+    // sem corrida com fecho/venda/movimento concorrente.
+    await tx.$queryRaw`SELECT "id" FROM "cash_shifts" WHERE "id" = ${shift.id}::uuid FOR UPDATE`;
+    const fresh = await tx.cashShift.findUnique({
+      where: { id: shift.id },
+      select: { status: true, expectedCents: true, operatorUserId: true },
+    });
+    if (!fresh || (fresh.status !== "OPEN" && fresh.status !== "CLOSING")) {
+      throw new ConflictError("Turno fechado não aceita movimentos.");
+    }
+    if (isExit && fresh.operatorUserId === ctx.userId) {
+      throw new BusinessRuleError(
+        "Quem opera o turno não regista saídas da própria caixa.",
+      );
+    }
+    if (isExit && input.amountCents > fresh.expectedCents) {
+      throw new BusinessRuleError(
+        "A saída não pode exceder o valor esperado em caixa neste turno.",
+      );
+    }
+
+    if (refund) {
+      const alreadyPaid = await tx.cashMovement.findFirst({
+        where: { refundId: refund.id },
+        select: { id: true },
+      });
+      if (alreadyPaid) {
+        throw new ConflictError("Este reembolso já foi pago em caixa.");
+      }
+      const claimed = await tx.refund.updateMany({
+        where: {
+          id: refund.id,
+          organizationId: ctx.organizationId!,
+          status: { in: ["APPROVED", "PROCESSING"] },
+        },
+        data: { status: "PROCESSING" },
+      });
+      if (claimed.count !== 1) {
+        throw new ConflictError("O reembolso já não está aprovado para pagamento.");
+      }
+    }
+
+    const delta = input.type === "CASH_IN" ? input.amountCents : -input.amountCents;
+    const shifted = await tx.cashShift.updateMany({
+      where: {
+        id: shift.id,
+        status: { in: ["OPEN", "CLOSING"] },
+        ...(isExit ? { expectedCents: { gte: input.amountCents } } : {}),
+      },
+      data: { expectedCents: { increment: delta } },
+    });
+    if (shifted.count !== 1) {
+      throw new ConflictError("O turno foi alterado durante o movimento. Recarregue a caixa.");
+    }
+
+    const created = await tx.cashMovement.create({
       data: {
         shiftId: shift.id,
         type: input.type,
         amountCents: input.amountCents,
         reason: input.reason,
-        authorizedByUserId: ctx.userId,
+        // Saída: quem regista é a segunda pessoa que autoriza. Entrada do
+        // próprio operador não tem autorizador; entrada de admin, ele.
+        authorizedByUserId: isExit || !isOperator ? ctx.userId : null,
+        registeredByUserId: ctx.userId,
+        refundId: refund?.id ?? null,
       },
+      select: { id: true },
     });
-    // Esperado do turno acompanha entradas/saídas autorizadas
-    const delta = input.type === "CASH_IN" ? input.amountCents : -input.amountCents;
-    await tx.cashShift.update({
-      where: { id: shift.id },
-      data: { expectedCents: { increment: delta } },
-    });
+
+    await writeAudit(
+      {
+        organizationId: ctx.organizationId!,
+        actorUserId: ctx.userId,
+        // TODO(audit): acrescentar "cash.movement_registered" à união
+        // AuditAction em shared/audit.ts (fora dos ficheiros deste agente).
+        action: "cash.movement_registered" as never,
+        critical: true,
+        before: sanitizeForAudit({ shiftId: shift.id, expectedCents: fresh.expectedCents }),
+        after: sanitizeForAudit({
+          movementId: created.id,
+          shiftId: shift.id,
+          operatorUserId: fresh.operatorUserId,
+          type: input.type,
+          amountCents: input.amountCents,
+          reason: input.reason,
+          refundId: refund?.id ?? null,
+          expectedCents: fresh.expectedCents + delta,
+        }),
+      },
+      tx,
+    );
+    return created;
   });
+
+  return { movementId: movement.id, shiftId: shift.id, type: input.type };
 }
 
-/** Fechar turno: contagem, diferença registada (nunca ignorada). */
+/**
+ * Fechar turno: contagem, diferença registada (nunca ignorada) — F-05.
+ * Só o operador do turno fecha o seu turno (com shift:close, como
+ * vendedor do evento, ou sendo admin). Turno alheio: só admin da
+ * organização/plataforma e com justificação registada — organizador do
+ * evento NÃO fecha o turno de outro vendedor.
+ */
 export async function closeShift(ctx: AuthContext, input: CloseShiftInput) {
   if (!ctx.organizationId) throw new ForbiddenError("no-active-organization");
   const shift = await prisma.cashShift.findUnique({
@@ -261,24 +492,48 @@ export async function closeShift(ctx: AuthContext, input: CloseShiftInput) {
     include: { organization: { select: { currency: true } } },
   });
   if (!shift || shift.organizationId !== ctx.organizationId) throw new NotFoundError("Turno");
-  if (!ctx.permissions.has("shift:close")) {
+
+  const isOperator = shift.operatorUserId === ctx.userId;
+  const justification =
+    input.adminJustification?.trim() ||
+    (input.differenceNotes && input.differenceNotes.trim().length >= 10
+      ? input.differenceNotes.trim()
+      : null);
+  if (isOperator) {
     if (
-      shift.operatorUserId !== ctx.userId ||
-      !shift.eventId ||
-      !(await hasApprovedEventStaffRole(ctx, shift.eventId, "SELLER"))
+      !ctx.permissions.has("shift:close") &&
+      !isCashAdmin(ctx) &&
+      (!shift.eventId || !(await hasApprovedEventStaffRole(ctx, shift.eventId, "SELLER")))
     ) {
       throw new ForbiddenError("shift:close");
+    }
+  } else {
+    if (!isCashAdmin(ctx)) throw new ForbiddenError("shift:close");
+    if (!justification) {
+      throw new BusinessRuleError(
+        "Fechar o turno de outra pessoa exige justificação registada (mín. 10 caracteres).",
+      );
     }
   }
   if (shift.status !== "OPEN" && shift.status !== "CLOSING") {
     throw new ConflictError("Turno já fechado.");
   }
 
-  const differenceCents = input.countedCents - shift.expectedCents;
-
-  await prisma.$transaction(async (tx) => {
-    await tx.cashShift.update({
+  const result = await prisma.$transaction(async (tx) => {
+    // Lock + claim de estado: fechos concorrentes não criam dois depósitos
+    // nem duas diferenças, e a diferença usa o esperado fresco.
+    await tx.$queryRaw`SELECT "id" FROM "cash_shifts" WHERE "id" = ${shift.id}::uuid FOR UPDATE`;
+    const fresh = await tx.cashShift.findUnique({
       where: { id: shift.id },
+      select: { status: true, expectedCents: true, operatorUserId: true },
+    });
+    if (!fresh || (fresh.status !== "OPEN" && fresh.status !== "CLOSING")) {
+      throw new ConflictError("Turno já fechado.");
+    }
+    const differenceCents = input.countedCents - fresh.expectedCents;
+
+    const claimed = await tx.cashShift.updateMany({
+      where: { id: shift.id, status: { in: ["OPEN", "CLOSING"] } },
       data: {
         status: "CLOSED",
         countedCents: input.countedCents,
@@ -290,6 +545,7 @@ export async function closeShift(ctx: AuthContext, input: CloseShiftInput) {
         closedByUserId: ctx.userId,
       },
     });
+    if (claimed.count !== 1) throw new ConflictError("Turno já fechado.");
 
     // Diferença é sempre registada no livro-razão (CASH_DIFFERENCE)
     if (differenceCents !== 0) {
@@ -312,25 +568,60 @@ export async function closeShift(ctx: AuthContext, input: CloseShiftInput) {
       // real e decide se mantém ou encerra a diferença.
       data: {
         shiftId: shift.id,
-        amountCents: Math.max(input.countedCents, shift.expectedCents),
-        outstandingCents: Math.max(input.countedCents, shift.expectedCents),
+        amountCents: Math.max(input.countedCents, fresh.expectedCents),
+        outstandingCents: Math.max(input.countedCents, fresh.expectedCents),
         status: "COUNTED",
       },
     });
+
+    await writeAudit(
+      {
+        organizationId: shift.organizationId,
+        actorUserId: ctx.userId,
+        action: "shift.difference_recorded",
+        critical: true,
+        before: sanitizeForAudit({ expectedCents: fresh.expectedCents }),
+        after: sanitizeForAudit({
+          shiftId: shift.id,
+          operatorUserId: fresh.operatorUserId,
+          closedByOtherAdmin: !isOperator,
+          adminJustification: isOperator ? null : justification,
+          countedCents: input.countedCents,
+          differenceCents,
+        }),
+      },
+      tx,
+    );
+    return { differenceCents };
   });
 
-  await writeAudit({
-    organizationId: shift.organizationId,
-    actorUserId: ctx.userId,
-    action: "shift.difference_recorded",
-    before: sanitizeForAudit({ expectedCents: shift.expectedCents }),
-    after: sanitizeForAudit({
-      countedCents: input.countedCents,
-      differenceCents,
-    }),
-  });
+  return { shiftId: shift.id, differenceCents: result.differenceCents, status: "CLOSED" };
+}
 
-  return { shiftId: shift.id, differenceCents, status: "CLOSED" };
+/**
+ * Âmbito de quem confirma um depósito (F4/F5/F-05):
+ * - nunca o operador do turno (não confirma o próprio dinheiro nem apaga
+ *   a própria diferença com clearDifference);
+ * - admin da organização/plataforma confirma qualquer depósito da org;
+ * - turno de evento: só o organizador desse evento (permissão de
+ *   organização não salta para eventos alheios);
+ * - turno sem evento: exige `cash:deposit`.
+ */
+async function assertDepositConfirmer(
+  ctx: AuthContext,
+  shift: { operatorUserId: string; eventId: string | null },
+) {
+  if (shift.operatorUserId === ctx.userId) {
+    throw new BusinessRuleError(
+      "Quem operou o turno não confirma o próprio depósito nem apaga a própria diferença: é preciso outra pessoa.",
+    );
+  }
+  if (isCashAdmin(ctx)) return;
+  if (shift.eventId) {
+    await assertEventOrganizer(ctx, shift.eventId);
+    return;
+  }
+  if (!ctx.permissions.has("cash:deposit")) throw new ForbiddenError("cash:deposit");
 }
 
 /** Organização confirma que recebeu o dinheiro contado no fecho do turno. */
@@ -345,6 +636,7 @@ export async function confirmCashDeposit(ctx: AuthContext, input: { depositId: s
           organizationId: true,
           eventId: true,
           status: true,
+          operatorUserId: true,
         },
       },
     },
@@ -352,19 +644,17 @@ export async function confirmCashDeposit(ctx: AuthContext, input: { depositId: s
   if (!deposit || deposit.shift.organizationId !== ctx.organizationId) {
     throw new NotFoundError("Entrega de caixa");
   }
-  if (!ctx.permissions.has("cash:deposit") && !ctx.permissions.has("shift:reconcile")) {
-    if (!deposit.shift.eventId) throw new ForbiddenError("cash:deposit");
-    await assertEventOrganizer(ctx, deposit.shift.eventId);
-  }
+  await assertDepositConfirmer(ctx, deposit.shift);
   if (deposit.status === "CONFIRMED") throw new ConflictError("Esta entrega já foi confirmada.");
   if (!["COUNTED", "HANDED_OVER", "DEPOSITED"].includes(deposit.status)) {
     throw new BusinessRuleError("Esta entrega não pode ser confirmada neste estado.");
   }
+  if (input.receivedCents < 0) throw new BusinessRuleError("O valor recebido não pode ser negativo.");
   const outstandingCents = deposit.outstandingCents || deposit.amountCents;
   if (input.receivedCents > outstandingCents) throw new BusinessRuleError("O valor recebido não pode exceder o valor pendente.");
   const remainingCents = outstandingCents - input.receivedCents;
-  if (remainingCents > 0 && input.clearDifference && !input.differenceNotes?.trim()) {
-    throw new BusinessRuleError("Justifique a diferença após conversar pessoalmente com o vendedor.");
+  if (remainingCents > 0 && input.clearDifference && (input.differenceNotes?.trim().length ?? 0) < 10) {
+    throw new BusinessRuleError("Justifique a diferença após conversar pessoalmente com o vendedor (mín. 10 caracteres).");
   }
   const cleared = remainingCents === 0 || input.clearDifference;
 
@@ -385,21 +675,24 @@ export async function confirmCashDeposit(ctx: AuthContext, input: { depositId: s
     });
     if (changed.count !== 1) throw new ConflictError("Esta entrega já foi confirmada.");
     if (cleared) await tx.cashShift.update({ where: { id: deposit.shift.id }, data: { status: "RECONCILED" } });
+    await writeAudit(
+      {
+        organizationId: ctx.organizationId!,
+        actorUserId: ctx.userId,
+        action: "cash.deposit_received",
+        critical: true,
+        after: sanitizeForAudit({ depositId: deposit.id, shiftId: deposit.shift.id, operatorUserId: deposit.shift.operatorUserId, receivedCents: input.receivedCents, remainingCents: cleared ? 0 : remainingCents, clearDifference: input.clearDifference, differenceNotes: input.differenceNotes }),
+      },
+      tx,
+    );
   });
 
-  await writeAudit({
-    organizationId: ctx.organizationId,
-    actorUserId: ctx.userId,
-    action: "cash.deposit_received",
-    after: sanitizeForAudit({ depositId: deposit.id, shiftId: deposit.shift.id, receivedCents: input.receivedCents, remainingCents: cleared ? 0 : remainingCents, clearDifference: input.clearDifference, differenceNotes: input.differenceNotes }),
-  });
   return { depositId: deposit.id, status: cleared ? "CONFIRMED" : "COUNTED", receivedCents: input.receivedCents, outstandingCents: cleared ? 0 : remainingCents };
 }
 
 /** Confirma, numa operação, os depósitos pendentes do mesmo evento/vendedor. */
 export async function confirmCashDeposits(ctx: AuthContext, input: { depositIds: string[]; receivedCents: number; clearDifference: boolean; differenceNotes?: string }) {
   if (!ctx.organizationId) throw new ForbiddenError("no-active-organization");
-  if (!ctx.permissions.has("cash:deposit") && !ctx.permissions.has("shift:reconcile")) throw new ForbiddenError("cash:deposit");
   const deposits = await prisma.cashDeposit.findMany({
     where: { id: { in: input.depositIds }, status: { in: ["COUNTED", "HANDED_OVER", "DEPOSITED"] }, shift: { organizationId: ctx.organizationId } },
     include: { shift: { select: { id: true, organizationId: true, operatorUserId: true, eventId: true } } },
@@ -411,11 +704,14 @@ export async function confirmCashDeposits(ctx: AuthContext, input: { depositIds:
   if (deposits.some((deposit) => deposit.shift.operatorUserId !== first.shift.operatorUserId || deposit.shift.eventId !== first.shift.eventId)) {
     throw new BusinessRuleError("Agrupe apenas valores do mesmo vendedor e evento.");
   }
+  // Mesmo âmbito da confirmação individual: nunca o operador, organizador
+  // só do seu evento, admin da org para o resto.
+  await assertDepositConfirmer(ctx, first.shift);
   const totalOutstanding = deposits.reduce((sum, deposit) => sum + (deposit.outstandingCents || deposit.amountCents), 0);
   if (input.receivedCents > totalOutstanding) throw new BusinessRuleError("O valor recebido não pode exceder o total pendente do evento.");
   if (input.receivedCents < 0) throw new BusinessRuleError("O valor recebido não pode ser negativo.");
   const differenceCents = totalOutstanding - input.receivedCents;
-  if (differenceCents > 0 && input.clearDifference && !input.differenceNotes?.trim()) throw new BusinessRuleError("Justifique a diferença após conversar pessoalmente com o vendedor.");
+  if (differenceCents > 0 && input.clearDifference && (input.differenceNotes?.trim().length ?? 0) < 10) throw new BusinessRuleError("Justifique a diferença após conversar pessoalmente com o vendedor (mín. 10 caracteres).");
 
   let remainingReceived = input.receivedCents;
   const updates: { id: string; shiftId: string; received: number; outstanding: number; cleared: boolean }[] = [];
@@ -447,12 +743,16 @@ export async function confirmCashDeposits(ctx: AuthContext, input: { depositIds:
       const unsettled = await tx.cashDeposit.count({ where: { shiftId, status: { in: ["COUNTED", "HANDED_OVER", "DEPOSITED"] } } });
       if (!unsettled) await tx.cashShift.update({ where: { id: shiftId }, data: { status: "RECONCILED" } });
     }
-  });
-  await writeAudit({
-    organizationId: ctx.organizationId,
-    actorUserId: ctx.userId,
-    action: "cash.deposit_received",
-    after: sanitizeForAudit({ depositIds: updates.map((u) => u.id), receivedCents: input.receivedCents, pendingDifferenceCents: input.clearDifference ? 0 : differenceCents, clearDifference: input.clearDifference, differenceNotes: input.differenceNotes }),
+    await writeAudit(
+      {
+        organizationId: ctx.organizationId!,
+        actorUserId: ctx.userId,
+        action: "cash.deposit_received",
+        critical: true,
+        after: sanitizeForAudit({ depositIds: updates.map((u) => u.id), operatorUserId: first.shift.operatorUserId, receivedCents: input.receivedCents, pendingDifferenceCents: input.clearDifference ? 0 : differenceCents, clearDifference: input.clearDifference, differenceNotes: input.differenceNotes }),
+      },
+      tx,
+    );
   });
   return { depositIds: updates.map((u) => u.id), receivedCents: input.receivedCents, outstandingCents: input.clearDifference ? 0 : differenceCents, status: input.clearDifference || differenceCents === 0 ? "CONFIRMED" : "COUNTED" };
 }

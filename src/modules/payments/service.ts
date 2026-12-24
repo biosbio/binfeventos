@@ -18,7 +18,11 @@ import { registerAllAdapters } from "./adapters";
 
 // Regista os adaptadores apenas no módulo de serviço, executado no servidor.
 registerAllAdapters();
-import type { InitiatePaymentInput, ManualReviewInput } from "./schemas";
+import {
+  MANUAL_REVIEW_SECOND_REVIEW_THRESHOLD_CENTS,
+  type InitiatePaymentInput,
+  type ManualReviewInput,
+} from "./schemas";
 import { markHoldVerifying } from "@/modules/inventory/service";
 
 // ============================================================
@@ -777,14 +781,44 @@ export async function handleWebhook(
   return { processed: true };
 }
 
-/** Opção C: revisão manual por operador autorizado — exige evidência escrita. */
-export async function manualReview(ctx: AuthContext, input: ManualReviewInput): Promise<void> {
+/**
+ * Opção C + F3: revisão manual por operador autorizado.
+ *
+ * - Nunca confirmar/recusar a própria compra nem a própria venda
+ *   (comprador da encomenda ou operador do turno da venda presencial).
+ * - CONFIRM com prestador real exige `queryStatus` ao prestador e só
+ *   confirma se ele disser CONFIRMED — evidência escrita não chega.
+ *   Exceções registadas em auditoria: prestador em dinheiro (sem
+ *   adaptador; dinheiro físico conferido) e sandbox fora de produção
+ *   (demo; em produção o sandbox nem está configurado).
+ * - Acima de MANUAL_REVIEW_SECOND_REVIEW_THRESHOLD_CENTS, a primeira
+ *   pessoa só regista a decisão; uma segunda pessoa diferente executa.
+ * - DECLINE de pagamento já capturado (queryStatus CONFIRMED ou payload
+ *   do prestador confirmado) cria obrigação de reembolso ao comprador e
+ *   não liberta o lugar para revenda enquanto o dinheiro não voltar.
+ */
+export async function manualReview(
+  ctx: AuthContext,
+  input: ManualReviewInput,
+): Promise<{ pendingSecondReview: boolean; refundObligationId?: string | null }> {
   const organizationId = ctx.organizationId;
   if (!organizationId) throw new ForbiddenError("no-active-organization");
   if (!ctx.permissions.has("payment:review")) throw new ForbiddenError("payment:review");
 
   const payment = await prisma.payment.findUnique({
     where: { id: input.paymentId },
+    include: {
+      order: {
+        select: {
+          buyerUserId: true,
+          buyerEmail: true,
+          shiftId: true,
+          status: true,
+          holdId: true,
+        },
+      },
+      provider: { select: { code: true, adapterConfig: true } },
+    },
   });
   if (!payment || payment.organizationId !== organizationId) {
     throw new NotFoundError("Pagamento");
@@ -792,16 +826,141 @@ export async function manualReview(ctx: AuthContext, input: ManualReviewInput): 
   if (payment.status !== "UNDER_REVIEW" && payment.status !== "AWAITING_AUTHORIZATION") {
     throw new BusinessRuleError("Pagamento não está pendente de análise.");
   }
+  if (
+    payment.order.buyerUserId === ctx.userId ||
+    payment.order.buyerEmail.trim().toLowerCase() === ctx.email.trim().toLowerCase()
+  ) {
+    throw new BusinessRuleError(
+      "Não pode rever manualmente o pagamento da sua própria compra.",
+    );
+  }
+  if (payment.order.shiftId) {
+    const shift = await prisma.cashShift.findUnique({
+      where: { id: payment.order.shiftId },
+      select: { operatorUserId: true },
+    });
+    if (shift?.operatorUserId === ctx.userId) {
+      throw new BusinessRuleError(
+        "Não pode rever manualmente o pagamento de uma venda do seu próprio turno.",
+      );
+    }
+  }
+
+  // Estado no prestador (quando há prestador real consultável).
+  const providerCode = payment.provider.code;
+  const adapter = getAdapter(providerCode);
+  const adapterConfig = (payment.provider.adapterConfig ?? {}) as Record<string, unknown>;
+  const isSandboxDemo = providerCode === "sandbox" && process.env.NODE_ENV !== "production";
+  const hasQueryableProvider = Boolean(adapter) && providerCode !== "cash" && !isSandboxDemo;
+  let providerStatus: ProviderResultStatus | null = null;
+  if (hasQueryableProvider) {
+    if (!adapter!.isConfigured(adapterConfig)) {
+      if (input.decision === "CONFIRM") {
+        throw new BusinessRuleError(
+          "Prestador não configurado para consulta: não é possível confirmar manualmente sem verificar o estado no prestador.",
+        );
+      }
+    } else if (!payment.providerRef) {
+      if (input.decision === "CONFIRM") {
+        throw new BusinessRuleError(
+          "Pagamento sem referência do prestador: não é possível confirmar manualmente sem consultar o prestador.",
+        );
+      }
+    } else {
+      try {
+        providerStatus = await adapter!.queryStatus(payment.providerRef, adapterConfig);
+      } catch {
+        providerStatus = "UNKNOWN";
+      }
+      if (input.decision === "CONFIRM" && providerStatus !== "CONFIRMED") {
+        throw new BusinessRuleError(
+          `O prestador não confirma este pagamento (estado: ${providerStatus}). A confirmação manual fica bloqueada até o prestador o confirmar.`,
+        );
+      }
+    }
+  }
+
+  // Segunda pessoa acima do teto: primeira regista, segunda executa.
+  let firstReviewerUserId: string | null = null;
+  if (payment.amountCents > MANUAL_REVIEW_SECOND_REVIEW_THRESHOLD_CENTS) {
+    const firstAt = payment.manualReviewFirstAt;
+    const firstIsFresh =
+      Boolean(payment.manualReviewFirstReviewerUserId) &&
+      Boolean(firstAt) &&
+      Date.now() - firstAt!.getTime() < 24 * 60 * 60 * 1000;
+    if (!firstIsFresh) {
+      await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT "id" FROM "payments" WHERE "id" = ${payment.id}::uuid FOR UPDATE`;
+        const fresh = await tx.payment.findUnique({
+          where: { id: payment.id },
+          select: {
+            status: true,
+            manualReviewFirstReviewerUserId: true,
+            manualReviewFirstAt: true,
+          },
+        });
+        if (!fresh || !["UNDER_REVIEW", "AWAITING_AUTHORIZATION"].includes(fresh.status)) {
+          throw new ConflictError("Pagamento já foi processado.");
+        }
+        const stillFresh =
+          Boolean(fresh.manualReviewFirstReviewerUserId) &&
+          Boolean(fresh.manualReviewFirstAt) &&
+          Date.now() - fresh.manualReviewFirstAt!.getTime() < 24 * 60 * 60 * 1000;
+        if (stillFresh && fresh.manualReviewFirstReviewerUserId !== ctx.userId) {
+          throw new ConflictError(
+            "Já existe uma primeira revisão registada por outra pessoa. Recarregue e decida como segundo revisor.",
+          );
+        }
+        await tx.payment.update({
+          where: { id: payment.id },
+          data: {
+            manualReviewFirstReviewerUserId: ctx.userId,
+            manualReviewFirstDecision: input.decision,
+            manualReviewFirstAt: new Date(),
+          },
+        });
+        await writeAudit(
+          {
+            organizationId: organizationId,
+            actorUserId: ctx.userId,
+            action: "payment.reviewed",
+            critical: true,
+            after: sanitizeForAudit({
+              paymentId: payment.id,
+              decision: input.decision,
+              amountCents: payment.amountCents,
+              pendingSecondReview: true,
+              providerStatus,
+              evidence: input.evidenceNotes,
+            }),
+          },
+          tx,
+        );
+      });
+      return { pendingSecondReview: true };
+    }
+    if (payment.manualReviewFirstReviewerUserId === ctx.userId) {
+      throw new BusinessRuleError(
+        "Acima do teto de revisão manual, a decisão registada por si só pode ser executada por um segundo revisor diferente.",
+      );
+    }
+    if (payment.manualReviewFirstDecision !== input.decision) {
+      throw new ConflictError(
+        "A primeira revisão registou uma decisão diferente. Divergência acima do teto tem de ser resolvida fora desta revisão (nova primeira revisão após expirar a anterior).",
+      );
+    }
+    firstReviewerUserId = payment.manualReviewFirstReviewerUserId;
+  }
+
+  const clearFirstReview = {
+    manualReviewFirstReviewerUserId: null,
+    manualReviewFirstDecision: null,
+    manualReviewFirstAt: null,
+  };
 
   if (input.decision === "CONFIRM") {
     // A confirmação manual percorre o mesmo fluxo transacional da confirmação
     // do prestador: pagamento, encomenda, inventário e bilhetes.
-    const provider = await prisma.paymentProvider.findUnique({
-      where: { id: payment.providerId },
-      select: { code: true },
-    });
-    if (!provider) throw new NotFoundError("Prestador");
-
     const manualProviderRef = payment.providerRef ?? `manual_${payment.id}`;
     if (!payment.providerRef) {
       await prisma.payment.update({
@@ -811,8 +970,8 @@ export async function manualReview(ctx: AuthContext, input: ManualReviewInput): 
     }
     await confirmPayment(
       manualProviderRef,
-      { source: "manual-review", evidenceNotes: input.evidenceNotes },
-      provider.code
+      { source: "manual-review", evidenceNotes: input.evidenceNotes, providerStatus },
+      providerCode
     );
     const confirmedPayment = await prisma.payment.findUnique({
       where: { id: payment.id },
@@ -827,41 +986,112 @@ export async function manualReview(ctx: AuthContext, input: ManualReviewInput): 
           paymentId: payment.id,
           decision: "CONFIRM",
           outcome: confirmedPayment?.status ?? "UNKNOWN",
+          providerStatus,
           evidence: input.evidenceNotes,
         }),
       });
       throw new BusinessRuleError(
-        "A encomenda já não pode ser confirmada automaticamente; o pagamento permanece em revisão financeira."
+        "A encomenda já não pode ser confirmada automaticamente; o pagamento permanece em revisão financeira.",
       );
     }
+    await prisma.payment.update({
+      where: { id: payment.id },
+      data: clearFirstReview,
+    });
     await writeAudit({
       organizationId: organizationId,
       actorUserId: ctx.userId,
       action: "payment.reviewed",
+      critical: true,
       after: sanitizeForAudit({
         paymentId: payment.id,
         decision: "CONFIRM",
+        amountCents: payment.amountCents,
+        providerStatus,
+        sandboxDemoExemption: isSandboxDemo,
+        firstReviewerUserId,
         evidence: input.evidenceNotes,
       }),
     });
-  } else {
-    await prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT "id" FROM "orders" WHERE "id" = ${payment.orderId}::uuid FOR UPDATE`;
-      const changed = await tx.payment.updateMany({
+    return { pendingSecondReview: false };
+  }
+
+  // DECLINE: capturado = prestador diz CONFIRMED ou o payload guardado do
+  // prestador já trazia confirmação (ex.: divergência de montante).
+  const rawPayload = payment.providerRawPayload as { status?: unknown } | null;
+  const rawStatus = typeof rawPayload?.status === "string" ? rawPayload.status : null;
+  const captured =
+    providerStatus === "CONFIRMED" || rawStatus === "CONFIRMED" || rawStatus === "PAID";
+
+  const refundObligationId = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT "id" FROM "orders" WHERE "id" = ${payment.orderId}::uuid FOR UPDATE`;
+    const changed = await tx.payment.updateMany({
+      where: {
+        id: payment.id,
+        organizationId: organizationId,
+        status: { in: ["UNDER_REVIEW", "AWAITING_AUTHORIZATION"] },
+      },
+      data: { status: "DECLINED", ...clearFirstReview },
+    });
+    if (changed.count !== 1) throw new ConflictError("Pagamento já foi processado.");
+
+    await tx.paymentAttempt.updateMany({
+      where: { paymentId: payment.id, status: "ACTIVE" },
+      data: { status: "FAILED", finishedAt: new Date() },
+    });
+
+    let obligationId: string | null = null;
+    if (captured) {
+      // Dinheiro do cliente capturado sem bilhetes: obrigação de
+      // reembolso ao comprador/meio original, sem duplicar se já existir
+      // reembolso ativo para este pagamento.
+      const existing = await tx.refund.findFirst({
         where: {
-          id: payment.id,
-          organizationId: organizationId,
-          status: { in: ["UNDER_REVIEW", "AWAITING_AUTHORIZATION"] },
+          paymentId: payment.id,
+          status: {
+            in: [
+              "REQUESTED",
+              "UNDER_ANALYSIS",
+              "APPROVED",
+              "PROCESSING",
+              "REFUND_AWAITING_PLATFORM_CONFIRMATION",
+              "COMPLETED",
+            ],
+          },
         },
-        data: { status: "DECLINED" },
+        select: { id: true },
       });
-      if (changed.count !== 1) throw new ConflictError("Pagamento já foi processado.");
-
-      await tx.paymentAttempt.updateMany({
-        where: { paymentId: payment.id, status: "ACTIVE" },
-        data: { status: "FAILED", finishedAt: new Date() },
-      });
-
+      if (existing) {
+        obligationId = existing.id;
+      } else {
+        const obligation = await tx.refund.create({
+          data: {
+            organizationId: organizationId,
+            orderId: payment.orderId,
+            paymentId: payment.id,
+            amountCents: payment.amountCents,
+            reason:
+              "Pagamento capturado recusado na revisão manual: obrigação de reembolso ao comprador pelo meio original.",
+            status: "REQUESTED",
+            requestedByUserId: ctx.userId,
+            obligationSource: "CAPTURED_PAYMENT_DECLINED",
+          },
+          select: { id: true },
+        });
+        obligationId = obligation.id;
+      }
+      // Não libertar o lugar para revenda nem reabrir a encomenda para
+      // novo pagamento enquanto o dinheiro capturado não for devolvido.
+      if (payment.order.holdId) {
+        await tx.inventoryHold.updateMany({
+          where: {
+            id: payment.order.holdId,
+            status: { in: ["RESERVED", "PENDING_PAYMENT", "VERIFYING"] },
+          },
+          data: { status: "VERIFYING" },
+        });
+      }
+    } else {
       const order = await tx.order.findUnique({
         where: { id: payment.orderId },
         select: { status: true, holdId: true },
@@ -885,16 +1115,28 @@ export async function manualReview(ctx: AuthContext, input: ManualReviewInput): 
           },
         });
       }
-    });
-    await writeAudit({
-      organizationId: organizationId,
-      actorUserId: ctx.userId,
-      action: "payment.reviewed",
-      after: sanitizeForAudit({
-        paymentId: payment.id,
-        decision: "DECLINE",
-        evidence: input.evidenceNotes,
-      }),
-    });
-  }
+    }
+
+    await writeAudit(
+      {
+        organizationId: organizationId,
+        actorUserId: ctx.userId,
+        action: "payment.reviewed",
+        critical: true,
+        after: sanitizeForAudit({
+          paymentId: payment.id,
+          decision: "DECLINE",
+          amountCents: payment.amountCents,
+          providerStatus,
+          captured,
+          refundObligationId: obligationId,
+          firstReviewerUserId,
+          evidence: input.evidenceNotes,
+        }),
+      },
+      tx,
+    );
+    return obligationId;
+  });
+  return { pendingSecondReview: false, refundObligationId };
 }

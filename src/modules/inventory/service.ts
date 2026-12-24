@@ -37,6 +37,20 @@ import type {
 /** Duração padrão da reserva temporária (10 minutos). */
 const HOLD_TTL_MS = 10 * 60 * 1000;
 
+/**
+ * F-02: quem gere tipos/lotes/preços é o responsável/co-organizador
+ * DAQUELE evento. A permissão de organização (ticketType:manage /
+ * batch:manage, que todo o ORGANIZER tem) NÃO salta esta verificação —
+ * só o administrador da organização (org:manage) gere eventos alheios.
+ */
+async function assertCatalogManager(ctx: AuthContext, eventId: string) {
+  if (ctx.permissions.has("org:manage")) {
+    await assertOrgActive(ctx.organizationId!);
+    return;
+  }
+  await assertEventOrganizer(ctx, eventId);
+}
+
 /** Escopo multiempresa: tipo de bilhete da organização do contexto. */
 async function scopedTicketType(ctx: AuthContext, ticketTypeId: string) {
   if (!ctx.organizationId) throw new ForbiddenError("no-active-organization");
@@ -45,7 +59,7 @@ async function scopedTicketType(ctx: AuthContext, ticketTypeId: string) {
     include: { event: { select: { id: true, status: true, organizationId: true } } },
   });
   if (!tt || tt.organizationId !== ctx.organizationId) throw new NotFoundError("Tipo de bilhete");
-  if (!ctx.permissions.has("ticketType:manage")) await assertEventOrganizer(ctx, tt.event.id);
+  await assertCatalogManager(ctx, tt.event.id);
   return tt;
 }
 
@@ -63,7 +77,7 @@ export async function createTicketType(ctx: AuthContext, input: CreateTicketType
     },
   });
   if (!event || event.organizationId !== organizationId) throw new NotFoundError("Evento");
-  if (!ctx.permissions.has("ticketType:manage")) await assertEventOrganizer(ctx, event.id);
+  await assertCatalogManager(ctx, event.id);
   if (["CANCELLED", "COMPLETED", "CLOSED"].includes(event.status)) {
     throw new BusinessRuleError("Evento em estado terminal.");
   }
@@ -304,7 +318,7 @@ export async function transitionBatch(
     select: { organizationId: true, status: true, eventId: true },
   });
   if (!tt || tt.organizationId !== ctx.organizationId) throw new NotFoundError("Lote");
-  if (!ctx.permissions.has("batch:manage")) await assertEventOrganizer(ctx, tt.eventId);
+  await assertCatalogManager(ctx, tt.eventId);
   if (tt.status !== "ACTIVE" && to === "OPEN") {
     throw new BusinessRuleError("Ative o tipo de bilhete antes de abrir o lote.");
   }

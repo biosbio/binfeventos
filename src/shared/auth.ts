@@ -1,6 +1,7 @@
 import { cookies } from "next/headers";
 import { prisma } from "@/shared/lib/prisma";
 import { sha256 } from "@/shared/lib/security";
+import { sessionCookieName, sessionCookieSecure } from "@/shared/lib/request-security";
 import { assertOrgActive } from "@/shared/audit";
 import { AppError, ForbiddenError, UnauthorizedError } from "@/shared/errors";
 import type { PermissionCode } from "@/shared/permissions";
@@ -14,8 +15,15 @@ import type { PermissionCode } from "@/shared/permissions";
 // - requirePermission valida ABAC: permissão + pertença à organização.
 // ============================================================
 
+/**
+ * Nome base do cookie em desenvolvimento. Em produção o nome real
+ * leva o prefixo __Host- (ver sessionCookieName) — não usar esta
+ * constante para ler/escrever o cookie.
+ */
 export const SESSION_COOKIE = "binf_session";
 const SESSION_TTL_MS = 12 * 60 * 60 * 1000; // 12 horas
+/** Janela curta de step-up do painel (A3): igual para login e /acesso-painel. */
+export const PANEL_VERIFIED_TTL_MS = 10 * 60 * 1000; // 10 minutos
 
 export interface AuthContext {
   userId: string;
@@ -35,7 +43,8 @@ export async function createSession(
   panelVerified = false,
 ): Promise<void> {
   const token = crypto.randomUUID() + "." + crypto.randomUUID().replace(/-/g, "");
-  const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
+  const now = Date.now();
+  const expiresAt = new Date(now + SESSION_TTL_MS);
 
   await prisma.session.create({
     data: {
@@ -43,14 +52,18 @@ export async function createSession(
       organizationId,
       tokenHash: sha256(token),
       expiresAt,
-      panelVerifiedUntil: panelVerified ? expiresAt : null,
+      // A3: mesmo com MFA no login, o painel só fica verificado
+      // por 10 minutos — nunca pelas 12h da sessão.
+      panelVerifiedUntil: panelVerified ? new Date(now + PANEL_VERIFIED_TTL_MS) : null,
     },
   });
 
   const store = await cookies();
-  store.set(SESSION_COOKIE, token, {
+  // A2: em produção, __Host- + Secure + HttpOnly + SameSite=Lax +
+  // Path=/ e sem Domain (requisitos do prefixo __Host-).
+  store.set(sessionCookieName(), token, {
     httpOnly: true, // SEC-03: inacessível a JavaScript
-    secure: process.env.NODE_ENV === "production",
+    secure: sessionCookieSecure(),
     sameSite: "lax",
     path: "/",
     expires: expiresAt,
@@ -60,19 +73,19 @@ export async function createSession(
 /** Revoga a sessão atual (logout / suspeita de abuso). */
 export async function revokeCurrentSession(): Promise<void> {
   const store = await cookies();
-  const token = store.get(SESSION_COOKIE)?.value;
+  const token = store.get(sessionCookieName())?.value;
   if (!token) return;
   await prisma.session.updateMany({
     where: { tokenHash: sha256(token), revokedAt: null },
     data: { revokedAt: new Date() },
   });
-  store.delete(SESSION_COOKIE);
+  store.delete(sessionCookieName());
 }
 
 /** Carrega o contexto de autenticação da sessão atual ou null. */
 export async function getAuthContext(): Promise<AuthContext | null> {
   const store = await cookies();
-  const token = store.get(SESSION_COOKIE)?.value;
+  const token = store.get(sessionCookieName())?.value;
   if (!token) return null;
 
   const session = await prisma.session.findUnique({
@@ -190,6 +203,6 @@ export async function markPanelVerified(sessionId: string): Promise<void> {
   const { prisma } = await import("@/shared/lib/prisma");
   await prisma.session.updateMany({
     where: { id: sessionId, revokedAt: null, expiresAt: { gt: new Date() } },
-    data: { panelVerifiedUntil: new Date(Date.now() + 10 * 60 * 1000) },
+    data: { panelVerifiedUntil: new Date(Date.now() + PANEL_VERIFIED_TTL_MS) },
   });
 }

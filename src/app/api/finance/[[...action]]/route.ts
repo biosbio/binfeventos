@@ -116,7 +116,7 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ action?: s
       const auth = await requirePermission("reserve:manage");
       const body = parse((await import("@/modules/finance/schemas")).releaseReserveSchema, await req.json());
       const { releaseReserve } = await import("@/modules/finance/ledger");
-      await releaseReserve(auth, body.reserveId, body.notes);
+      await releaseReserve(auth, body.reserveId, body.notes, body.secondApproverUserId);
       return NextResponse.json({ ok: true });
     }
 

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import { errorResponse, ValidationError } from "@/shared/errors";
 import { z } from "zod";
+import { clientIpFromHeaders } from "@/shared/lib/request-security";
 
 // ============================================================
 // Módulo users — rotas API (App Router do Next.js)
@@ -8,17 +9,18 @@ import { z } from "zod";
 //   POST /api/users/register   — registo público
 //   POST /api/users/login      — login (+ MFA obrigatório para administradores)
 //   POST /api/users/logout     — revoga sessão
-//   POST /api/users/mfa/setup  — inicia ativação TOTP (autenticado)
+//   POST /api/users/mfa/setup  — inicia ativação TOTP (autenticado + password)
 //   POST /api/users/mfa/confirm — confirma MFA
 // ============================================================
 
-/** Extrai IP do request (rate limiting de login). */
+/**
+ * IP do cliente para rate limiting (A5/E4): X-Forwarded-For /
+ * X-Real-IP só são lidos com TRUST_PROXY=true (proxy conhecido
+ * que os sobrescreve). Caso contrário devolve "unknown" e os
+ * serviços saltam o limite por IP, mantendo o limite por email.
+ */
 function clientIp(req: NextRequest): string {
-  return (
-    req.headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    req.headers.get("x-real-ip") ??
-    "unknown"
-  );
+  return clientIpFromHeaders(req.headers);
 }
 
 /** Valida o corpo contra um schema Zod (SEC-09). */
@@ -57,19 +59,28 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ action?: s
       }
 
       case "mfa/setup": {
+        // A4: enrolamento exige reautenticação (password atual).
         const { requireAuth } = await import("@/shared/auth");
         const ctxAuth = await requireAuth();
+        const body = parseBody(
+          (await import("@/modules/users/schemas")).mfaSetupSchema,
+          await req.json().catch(() => null),
+        );
         const { beginEnableMfa } = await import("@/modules/users/service");
-        const result = await beginEnableMfa(ctxAuth.userId);
+        const result = await beginEnableMfa(ctxAuth.userId, body.password, clientIp(req));
         return NextResponse.json({ ok: true, ...result });
       }
 
       case "mfa/confirm": {
         const { requireAuth } = await import("@/shared/auth");
         const ctxAuth = await requireAuth();
-        const body = parseBody((await import("@/modules/users/schemas")).enableMfaSchema, await req.json());
+        const body = parseBody(
+          (await import("@/modules/users/schemas")).enableMfaSchema,
+          await req.json().catch(() => null),
+        );
         const { confirmEnableMfa } = await import("@/modules/users/service");
-        await confirmEnableMfa(ctxAuth.userId, body.totpCode);
+        // Ao ativar, revoga as outras sessões; a atual continua.
+        await confirmEnableMfa(ctxAuth.userId, body.totpCode, body.password, ctxAuth.sessionId);
         return NextResponse.json({ ok: true });
       }
 

@@ -65,6 +65,7 @@ describe("finance: adjustLedgerSchema (compensatório)", () => {
         compensatesEntryId: "b3f1c0a0-0000-4000-8000-000000000061",
         description: "Estorno de lançamento indevido",
         amountCents: -5000,
+        secondApproverUserId: "b3f1c0a0-0000-4000-8000-000000000062",
       }).success
     ).toBe(true);
   });
@@ -73,7 +74,7 @@ describe("finance: adjustLedgerSchema (compensatório)", () => {
 describe("finance: reserveSchema", () => {
   it("exige motivo e valor positivo", () => {
     expect(
-      reserveSchema.safeParse({ amountCents: 100, reason: "risco de chargeback" }).success
+      reserveSchema.safeParse({ amountCents: 100, reason: "risco de chargeback", secondApproverUserId: "b3f1c0a0-0000-4000-8000-000000000062" }).success
     ).toBe(true);
     expect(reserveSchema.safeParse({ amountCents: -1, reason: "x".repeat(6) }).success).toBe(false);
   });

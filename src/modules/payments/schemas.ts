@@ -23,6 +23,13 @@ export const queryStatusSchema = z.object({
   paymentId: z.string().uuid(),
 });
 
+/**
+ * F3: acima deste valor, a revisão manual exige duas pessoas diferentes —
+ * a primeira regista a decisão e só um segundo revisor a executa.
+ * 50 000 cêntimos = 500,00 na moeda da encomenda.
+ */
+export const MANUAL_REVIEW_SECOND_REVIEW_THRESHOLD_CENTS = 50_000;
+
 export const manualReviewSchema = z.object({
   paymentId: z.string().uuid(),
   decision: z.enum(["CONFIRM", "DECLINE"]),

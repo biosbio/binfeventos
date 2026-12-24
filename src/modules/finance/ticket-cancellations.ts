@@ -124,7 +124,7 @@ export async function recordRefundExecution(ctx: AuthContext, input: { refundId:
   if (refund.status !== "PROCESSING" || (!refund.organizerAssumesRefund && !refund.platformOverride)) throw new ConflictError("A plataforma ainda não autorizou este reembolso.");
   const changed = await prisma.refund.updateMany({ where: { id: refund.id, status: "PROCESSING" }, data: { status: "REFUND_AWAITING_PLATFORM_CONFIRMATION", refundExecutedByUserId: ctx.userId, refundRecipient: input.recipient, refundMethod: input.method, refundPaidAt: input.paidAt, refundEvidenceRef: input.evidenceRef, refundEvidenceNotes: input.evidenceNotes } });
   if (changed.count !== 1) throw new ConflictError("Este pedido já foi atualizado.");
-  await writeAudit({ organizationId: refund.organizationId, actorUserId: ctx.userId, action: "refund.approved", after: sanitizeForAudit({ refundId: refund.id, stage: "refund_execution_recorded", recipient: input.recipient, method: input.method, paidAt: input.paidAt, evidenceRef: input.evidenceRef, evidenceNotes: input.evidenceNotes }) });
+  await writeAudit({ organizationId: refund.organizationId, actorUserId: ctx.userId, action: "refund.approved", critical: true, after: sanitizeForAudit({ refundId: refund.id, stage: "refund_execution_recorded", recipient: input.recipient, method: input.method, paidAt: input.paidAt, evidenceRef: input.evidenceRef, evidenceNotes: input.evidenceNotes }) });
   return { status: "REFUND_AWAITING_PLATFORM_CONFIRMATION" };
 }
 
@@ -154,7 +154,7 @@ export async function confirmRefundByPlatform(ctx: AuthContext, refundId: string
     await tx.order.update({ where: { id: refund.orderId }, data: { status: fully ? "REFUNDED" : "PARTIALLY_REFUNDED" } });
     await tx.payment.update({ where: { id: refund.paymentId }, data: { status: fully ? "REFUNDED" : "PARTIALLY_REFUNDED" } });
     await tx.financialLedgerEntry.create({ data: { organizationId: refund.organizationId, type: "REFUND", amountCents: -refund.amountCents, orderId: refund.orderId, refundId: refund.id, description: `Reembolso de bilhete confirmado pela plataforma. ${refund.refundMethod ?? ""} · ${refund.refundRecipient ?? ""}`, approvedByUserId: ctx.userId } });
+    await writeAudit({ organizationId: refund.organizationId, actorUserId: ctx.userId, action: "refund.completed", critical: true, after: sanitizeForAudit({ refundId, amountCents: refund.amountCents, recipient: refund.refundRecipient, method: refund.refundMethod, paidAt: refund.refundPaidAt, evidenceRef: refund.refundEvidenceRef, evidenceNotes: refund.refundEvidenceNotes }) }, tx);
   });
-  await writeAudit({ organizationId: refund.organizationId, actorUserId: ctx.userId, action: "refund.completed", after: sanitizeForAudit({ refundId, amountCents: refund.amountCents, recipient: refund.refundRecipient, method: refund.refundMethod, paidAt: refund.refundPaidAt, evidenceRef: refund.refundEvidenceRef, evidenceNotes: refund.refundEvidenceNotes }) });
   return { status: "COMPLETED" };
 }

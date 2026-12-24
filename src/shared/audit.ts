@@ -109,16 +109,28 @@ export interface AuditEntry {
   before?: unknown;
   after?: unknown;
   ip?: string | null;
+  /**
+   * Operação de dinheiro: a falha de auditoria PROPAGA (nunca é engolida).
+   * Passar também o cliente da transação para a auditoria fazer rollback
+   * com a operação — dinheiro sem rasto não pode ficar confirmado (F7).
+   */
+  critical?: boolean;
 }
 
 /**
- * Regista um evento de auditoria.
- * Falhas de auditoria NÃO devem interromper a operação de negócio principal,
- * mas são logadas para investigação (SEC-16).
+ * Regista um evento de auditoria (append-only; trigger na BD rejeita
+ * UPDATE/DELETE — ver migração de imutabilidade).
+ * - `critical: true` (dinheiro): a falha propaga; com `client` = transação
+ *   da operação, a falha faz rollback de tudo (F7).
+ * - restantes: a falha não interrompe o negócio, mas gera alerta
+ *   estruturado (JSON, nível "alert") — nunca silêncio (SEC-16).
  */
-export async function writeAudit(entry: AuditEntry): Promise<void> {
+export async function writeAudit(
+  entry: AuditEntry,
+  client: { auditLog: { create: (args: never) => Promise<unknown> } } = prisma as never,
+): Promise<void> {
   try {
-    await prisma.auditLog.create({
+    await client.auditLog.create({
       data: {
         organizationId: entry.organizationId,
         actorUserId: entry.actorUserId ?? null,
@@ -129,7 +141,17 @@ export async function writeAudit(entry: AuditEntry): Promise<void> {
       },
     });
   } catch (err) {
-    console.error("[audit-write-failed]", entry.action, err);
+    console.error(JSON.stringify({
+      level: "alert",
+      event: "audit_write_failed",
+      action: entry.action,
+      organizationId: entry.organizationId,
+      actorUserId: entry.actorUserId ?? null,
+      critical: entry.critical === true,
+      error: err instanceof Error ? err.message : String(err),
+      at: new Date().toISOString(),
+    }));
+    if (entry.critical) throw err;
   }
 }
 

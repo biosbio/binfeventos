@@ -33,7 +33,7 @@ import type {
 async function scopedEvent(ctx: AuthContext, eventId: string) {
   const event = await prisma.event.findUnique({
     where: { id: eventId },
-    include: { sessions: true },
+    include: { sessions: true, organization: { select: { status: true } } },
   });
   // Administrador da plataforma pode aprovar publicação globalmente.
   // Todos os restantes continuam estritamente limitados à organização da sessão.
@@ -46,10 +46,17 @@ async function scopedEvent(ctx: AuthContext, eventId: string) {
         select: { id: true },
       }),
   );
+  const isOrgAdmin =
+    Boolean(event) &&
+    ctx.organizationId === event!.organizationId &&
+    ctx.permissions.has("org:manage");
   if (
     !event ||
     (ctx.platformRole !== "PLATFORM_ADMIN" &&
-      (!ctx.organizationId || event.organizationId !== ctx.organizationId || (!isPrimaryOrganizer && !isApprovedCoOrganizer)))
+      (!ctx.organizationId ||
+        event.organizationId !== ctx.organizationId ||
+        event.organization.status !== "ACTIVE" ||
+        (!isPrimaryOrganizer && !isApprovedCoOrganizer && !isOrgAdmin)))
   ) {
     throw new NotFoundError("Evento"); // neutro: não revela existência em outra org
   }
@@ -486,20 +493,24 @@ export async function transitionEvent(
       }
     }
   }
-  // CANCELAR exige que não haja vendas confirmadas sem tratamento —
-  // verificação completa de reembolsos fica no Domínio 5 (Partes 13+);
-  // aqui registramos a intenção e o cancelamento operacional.
+  // F9: cancelar com vendas confirmadas sem plano de reembolso é
+  // RECUSADO (o dinheiro dos compradores não pode ficar com o
+  // organizador). Só PLATFORM_ADMIN pode cancelar nesse estado — e a
+  // liquidação do período fica congelada até os reembolsos concluírem
+  // (ver prepareSettlement). Adiar continua permitido e auditado.
   if (to === "CANCELLED" || to === "POSTPONED") {
     const confirmedOrders = await prisma.order.count({
       where: {
         sessionId: { in: event.sessions.map((s) => s.id) },
-        status: "CONFIRMED",
+        status: { in: ["CONFIRMED", "PARTIALLY_REFUNDED"] },
       },
     });
+    if (to === "CANCELLED" && confirmedOrders > 0 && ctx.platformRole !== "PLATFORM_ADMIN") {
+      throw new BusinessRuleError(
+        `Evento com ${confirmedOrders} encomenda(s) confirmada(s) não pode ser cancelado sem plano de reembolso aprovado pela plataforma. Contacte a administração BINF EVENTOS.`,
+      );
+    }
     if (confirmedOrders > 0) {
-      // Cancelamento com vendas exige decisão financeira explícita.
-      // Ação permitida, mas marcada para revisão — Domínio 5 tratará
-      // reembolsos; o audit registra o número de encomendas afetadas.
       await writeAudit({
         organizationId: event.organizationId,
         actorUserId: ctx.userId,
@@ -699,9 +710,25 @@ export async function listEvents(ctx: AuthContext, status?: EventStatus) {
   if (!ctx.organizationId && ctx.platformRole !== "PLATFORM_ADMIN") {
     throw new ForbiddenError("no-active-organization");
   }
+  // F-02: event:read não entrega os eventos (nem rascunhos) de outros
+  // organizadores da mesma organização. Org-wide só ORG_ADMIN/plataforma.
+  const orgWide =
+    ctx.platformRole === "PLATFORM_ADMIN" || ctx.permissions.has("org:manage");
   return prisma.event.findMany({
     where: {
       ...(ctx.platformRole === "PLATFORM_ADMIN" ? {} : { organizationId: ctx.organizationId! }),
+      ...(orgWide
+        ? {}
+        : {
+            OR: [
+              { responsibleUserId: ctx.userId },
+              {
+                staffMembers: {
+                  some: { userId: ctx.userId, role: "ORGANIZER", approvedAt: { not: null } },
+                },
+              },
+            ],
+          }),
       ...(status && { status }),
     },
     select: {

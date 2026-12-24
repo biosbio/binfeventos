@@ -74,40 +74,60 @@ async function main(): Promise<void> {
     },
   });
 
-  const adminEmail = process.env.ADMIN_EMAIL ?? "admin@binf.local";
+  // A1: o seed SÓ cria o administrador; nunca promove uma conta
+  // pré-existente. O registo público não verifica email, por isso
+  // promover quem já tivesse ADMIN_EMAIL entregaria a plataforma
+  // a quem se registasse primeiro com esse email (password/MFA dele).
+  const adminEmail = (process.env.ADMIN_EMAIL ?? "admin@binf.local").trim().toLowerCase();
   const adminPassword = process.env.ADMIN_PASSWORD;
+  const adminSecret = process.env.ADMIN_MFA_SECRET;
   const existingAdmin = await prisma.user.findUnique({
     where: { email: adminEmail },
-    select: { id: true },
+    select: { id: true, platformRole: true, mfaEnabled: true },
   });
-  const adminSecret = process.env.ADMIN_MFA_SECRET;
-  if (
-    !existingAdmin &&
-    (
+
+  let admin: { id: string };
+  if (existingAdmin) {
+    // Só é aceite o administrador já criado por um seed anterior
+    // (PLATFORM_ADMIN com MFA ativo). Qualquer outra conta com
+    // este email — utilizador comum ou admin designado ainda sem
+    // MFA — aborta o seed sem tocar em papel, password nem MFA.
+    if (existingAdmin.platformRole !== "PLATFORM_ADMIN" || !existingAdmin.mfaEnabled) {
+      throw new Error(
+        `Seed abortado: já existe uma conta com ADMIN_EMAIL (${adminEmail}) que não é o administrador criado pelo seed ` +
+        `(platformRole=${existingAdmin.platformRole}, mfaEnabled=${existingAdmin.mfaEnabled}). ` +
+        "O seed nunca promove contas pré-existentes. Verifique manualmente quem é o dono dessa conta: " +
+        "apague/renomeie essa conta ou defina outro ADMIN_EMAIL, e volte a correr o seed."
+      );
+    }
+    admin = { id: existingAdmin.id };
+    console.log(`Administrador da plataforma já existia e foi preservado sem alterações: ${adminEmail}`);
+  } else {
+    if (
       !adminPassword ||
       !adminPasswordSchema.safeParse(adminPassword).success ||
       !adminSecret ||
       adminSecret.length < 16 ||
       !/^[0-9a-fA-F]{64}$/.test(process.env.MFA_ENCRYPTION_KEY ?? "")
-    )
-  ) {
-    throw new Error("Para criar o administrador, defina ADMIN_PASSWORD (mínimo 9 caracteres, com maiúscula, minúscula, número e símbolo), ADMIN_MFA_SECRET e MFA_ENCRYPTION_KEY (64 caracteres hexadecimais) no ambiente. Não use credenciais predefinidas nem partilhe esses segredos.");
+    ) {
+      throw new Error("Para criar o administrador, defina ADMIN_PASSWORD (mínimo 9 caracteres, com maiúscula, minúscula, número e símbolo), ADMIN_MFA_SECRET e MFA_ENCRYPTION_KEY (64 caracteres hexadecimais) no ambiente. Não use credenciais predefinidas nem partilhe esses segredos.");
+    }
+    // create (nunca upsert/update): se uma conta com este email
+    // aparecer entre a leitura e a criação, o unique de email
+    // faz a criação falhar em vez de promover essa conta.
+    admin = await prisma.user.create({
+      data: {
+        fullName: "Administrador da Plataforma",
+        platformRole: "PLATFORM_ADMIN",
+        email: adminEmail,
+        passwordHash: await hashPassword(adminPassword),
+        mfaEnabled: true,
+        mfaSecret: encryptMfaSecret(adminSecret),
+        status: "ACTIVE",
+      },
+      select: { id: true },
+    });
   }
-
-  const admin = await prisma.user.upsert({
-    where: { email: adminEmail },
-    update: { platformRole: "PLATFORM_ADMIN" },
-    create: {
-      fullName: "Administrador da Plataforma",
-      platformRole: "PLATFORM_ADMIN",
-      email: adminEmail,
-      passwordHash: await hashPassword(adminPassword!),
-      mfaEnabled: true,
-      mfaSecret: encryptMfaSecret(adminSecret!),
-      status: "ACTIVE",
-    },
-    select: { id: true },
-  });
 
   // Organização operacional inicial. O acesso administrativo à plataforma
   // é concedido separadamente por platformRole e continua protegido por MFA.
@@ -129,7 +149,7 @@ async function main(): Promise<void> {
     where: { organizationId: organization.id, userId: admin.id },
   });
 
-  console.log(`Seed concluído. Administrador da plataforma configurado: ${adminEmail}`);
+  console.log(`Seed concluído. Administrador da plataforma: ${adminEmail}`);
   console.log("MFA existente preservado; nenhum segredo MFA é apresentado na consola.");
 }
 

@@ -731,6 +731,12 @@ model Payment {
   refunds      Refund[]
   chargebacks  Chargeback[]
 
+  // Revisão manual acima do teto (F3): primeira decisão registada por um
+  // revisor; só um segundo revisor diferente a pode executar.
+  manualReviewFirstReviewerUserId String?   @db.Uuid
+  manualReviewFirstDecision       String?
+  manualReviewFirstAt             DateTime?
+
   @@index([orderId, status])
   @@index([providerRef])
   @@map("payments")
@@ -813,6 +819,11 @@ model Refund {
   order        Order         @relation(fields: [orderId], references: [id])
   payment      Payment       @relation(fields: [paymentId], references: [id])
   ticket       Ticket?       @relation(fields: [ticketId], references: [id])
+
+  // Origem da obrigação quando não é um pedido normal (F3): ex.
+  // "CAPTURED_PAYMENT_DECLINED" — pagamento capturado recusado na revisão
+  // manual gera obrigação de reembolso mesmo sem encomenda confirmada.
+  obligationSource String?
 
   @@index([orderId])
   @@index([ticketId])
@@ -1028,6 +1039,12 @@ model CashMovement {
   createdAt     DateTime        @default(now())
 
   shift CashShift @relation(fields: [shiftId], references: [id])
+
+  // REFUND_PAID tem de apontar para um Refund aprovado (F1); único para o
+  // mesmo reembolso nunca ser pago duas vezes em dinheiro. Quem registou
+  // o movimento (authorizedByUserId é quem autorizou a saída).
+  refundId           String? @unique @db.Uuid
+  registeredByUserId String? @db.Uuid
 
   @@index([shiftId])
   @@map("cash_movements")
