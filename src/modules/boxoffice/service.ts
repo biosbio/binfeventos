@@ -456,7 +456,7 @@ export async function registerCashMovement(
         actorUserId: ctx.userId,
         // TODO(audit): acrescentar "cash.movement_registered" à união
         // AuditAction em shared/audit.ts (fora dos ficheiros deste agente).
-        action: "cash.movement_registered" as never,
+        action: "cash.movement_registered",
         critical: true,
         before: sanitizeForAudit({ shiftId: shift.id, expectedCents: fresh.expectedCents }),
         after: sanitizeForAudit({

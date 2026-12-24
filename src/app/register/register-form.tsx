@@ -17,6 +17,7 @@ export default function RegisterForm({ nextPath }: { nextPath: string }) {
   const [email, setEmail] = useState("");
   const [phone, setPhone] = useState("");
   const [password, setPassword] = useState("");
+  const [website, setWebsite] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -28,7 +29,7 @@ export default function RegisterForm({ nextPath }: { nextPath: string }) {
       const res = await fetch("/api/users/register", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ fullName, email, phone, password }),
+        body: JSON.stringify({ fullName, email, phone, password, website }),
       });
       const data = (await res.json()) as { message?: string };
       if (!res.ok) {
@@ -54,6 +55,7 @@ export default function RegisterForm({ nextPath }: { nextPath: string }) {
 
         {error ? <div className="form-error" role="alert">{error}</div> : null}
         <form onSubmit={handleSubmit}>
+          <input type="text" name="website" tabIndex={-1} autoComplete="off" aria-hidden="true" style={{ position: "absolute", left: "-9999px", opacity: 0 }} value={website} onChange={(e) => setWebsite(e.target.value)} />
           <div className="form-field">
             <label htmlFor="fullName">Nome completo</label>
             <input

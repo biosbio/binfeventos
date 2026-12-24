@@ -91,8 +91,8 @@ export async function POST(req: NextRequest, ctx: { params: Promise<{ action?: s
       const auth = await requirePermission("payment:review");
       const body = parse((await import("@/modules/payments/schemas")).manualReviewSchema, await req.json());
       const { manualReview } = await import("@/modules/payments/service");
-      await manualReview(auth, body);
-      return NextResponse.json({ ok: true });
+      const result = await manualReview(auth, body);
+      return NextResponse.json({ ok: true, ...result });
     }
 
     return NextResponse.json({ code: "NOT_FOUND", message: "Ação desconhecida." }, { status: 404 });

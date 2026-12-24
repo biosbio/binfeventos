@@ -58,6 +58,7 @@ export type AuditAction =
   | "order.confirmed"
   | "order.cancelled"
   | "order.reviewed"
+  | "cash.movement_registered"
   | "payment.initiated"
   | "payment.confirmed"
   | "payment.declined"

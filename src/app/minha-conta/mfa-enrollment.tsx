@@ -8,6 +8,7 @@ export default function MfaEnrollment({ initiallyEnabled, adminAccessPending = f
   const [adminReady, setAdminReady] = useState(adminAccessPending && !initiallyEnabled);
   const [secret, setSecret] = useState("");
   const [code, setCode] = useState("");
+  const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -15,7 +16,7 @@ export default function MfaEnrollment({ initiallyEnabled, adminAccessPending = f
   async function begin() {
     setBusy(true); setError(""); setNotice("");
     try {
-      const response = await fetch("/api/users/mfa/setup", { method: "POST" });
+      const response = await fetch("/api/users/mfa/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password }) });
       const data = await response.json().catch(() => null);
       if (!data) throw new Error("A API de MFA devolveu uma resposta inválida. Reinicie o servidor e tente novamente.");
       if (!response.ok) throw new Error(data.message ?? "Não foi possível iniciar a configuração MFA.");
@@ -30,7 +31,7 @@ export default function MfaEnrollment({ initiallyEnabled, adminAccessPending = f
     event.preventDefault(); setBusy(true); setError(""); setNotice("");
     try {
       const response = await fetch("/api/users/mfa/confirm", {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ totpCode: code }),
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ totpCode: code, password }),
       });
       const data = await response.json().catch(() => null);
       if (!data) throw new Error("A API de MFA devolveu uma resposta inválida. Reinicie o servidor e tente novamente.");
@@ -50,7 +51,7 @@ export default function MfaEnrollment({ initiallyEnabled, adminAccessPending = f
     {error ? <p className="form-error" role="alert">{error}</p> : null}
     {notice ? <p className="form-success" role="status">{notice}</p> : null}
     {enabled && !adminReady && adminAccessPending ? <Link className="button button-primary" href="/admin">Abrir administração</Link> : null}
-    {!enabled && !secret ? <button className="button button-secondary" type="button" disabled={busy} onClick={() => void begin()}>{busy ? "A iniciar…" : "Configurar MFA"}</button> : null}
+    {!enabled && !secret ? <><label className="form-field"><span>Senha atual (confirmação de identidade)</span><input type="password" autoComplete="current-password" required value={password} onChange={(event) => setPassword(event.target.value)} /></label><button className="button button-secondary" type="button" disabled={busy || !password} onClick={() => void begin()}>{busy ? "A iniciar…" : "Configurar MFA"}</button></> : null}
     {!enabled && secret ? <form className="admin-user-edit" onSubmit={confirm}>
       <label className="form-field"><span>Segredo para inserir manualmente na aplicação autenticadora</span><input readOnly value={secret} onFocus={(event) => event.currentTarget.select()} /></label>
       <label className="form-field"><span>Código de confirmação</span><input inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{6}" maxLength={6} required value={code} onChange={(event) => setCode(event.target.value.replace(/\D/g, "").slice(0, 6))} /></label>
